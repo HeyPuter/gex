@@ -1702,6 +1702,16 @@ export class ProcessHost {
     }
     if (!left.length) {
       this.#moduleCache.delete(proc);
+      // And its spare record, which holds the process's memory and module
+      // store: dropped above only while spares were left, and a process
+      // that offered at a thread's start (`atThread`) and had none started,
+      // or had them let go past SPARE_MAX, kept it here after its end -- an
+      // engine reservation (about 8 GiB) for every threaded program that
+      // had run. A large apt install left about forty, and its processes ran
+      // out ("the tab can hold no more process memories").
+      this.#spareRec.delete(proc);
+      this.#threadsOf.delete(proc);
+      this.#startsOf.delete(proc);
     }
     const slice = this.#stackOf.get(key);
     if (slice !== undefined) {
