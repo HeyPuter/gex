@@ -263,6 +263,9 @@ let recyclable = true;
 /// the spare waits for it, or the wait it answers. `thread` null: let go.
 let spareGot = null;
 let spareWaiter = null;
+/// The host's answer to `needMemory` (host.mjs `#makeRoom`): resolved by its
+/// `memoryRoom`.
+let roomWaiter = null;
 
 // Standard input, as it arrives. A guest read that finds nothing asks the
 // host and waits here; `readStdin` below is what the run loop awaits.
@@ -277,11 +280,57 @@ let lflag = () => 0;
 let lastLflag = 0;
 let winsize = () => {};
 
+/**
+ * `make()`, and if the tab had no address space left for a new memory
+ * (`wasmMemory`'s error), the host asked to make room (`needMemory`: it ends
+ * its idle Workers, whose realms may still hold exited processes' memories
+ * the engine has not collected, host.mjs `#makeRoom`) and `make()` tried
+ * again, a few times, as the ended Workers' reservations come back. Only for
+ * a process making a memory of its own (`fresh`).
+ */
+async function withRoom(make, fresh) {
+  const full = (e) => fresh && /can hold no more process memories/.test(e?.message ?? '');
+  try {
+    return make();
+  } catch (e) {
+    if (!full(e) || (SP_CODE && single.on)) throw e;
+    let last = e;
+    for (const ms of ROOM_RETRY_MS) {
+      await Promise.race([
+        new Promise((r) => {
+          roomWaiter = r;
+          port.post({ kind: 'needMemory' });
+        }),
+        new Promise((r) => setTimeout(r, ROOM_ANSWER_MS)),
+      ]);
+      roomWaiter = null;
+      await new Promise((r) => setTimeout(r, ms));
+      try {
+        return make();
+      } catch (e2) {
+        if (!full(e2)) throw e2;
+        last = e2;
+      }
+    }
+    throw last;
+  }
+}
+/** How long `withRoom` waits after the host's answer before each try: an
+ *  ended Worker's address space comes back as its isolate is torn down. */
+const ROOM_RETRY_MS = [20, 200, 1000];
+/** How long it waits for that answer. */
+const ROOM_ANSWER_MS = 2000;
+
 // Nothing in here may fail quietly: the handler is async, so a throw becomes a
 // rejected promise nobody holds, and a Worker that rejects on the way in looks
 // exactly like one that is busy.
 port.on((msg) => {
   // A spare's thread, or its letting go (`spareGot`): never a start.
+  if (msg?.kind === 'memoryRoom') {
+    roomWaiter?.();
+    roomWaiter = null;
+    return;
+  }
   if (msg?.kind === 'spareGo') {
     if (spareWaiter) spareWaiter(msg.thread ?? null);
     else spareGot = msg;
@@ -920,22 +969,21 @@ async function handle(msg) {
   // Back to the process's own type, should the pool's have been the other.
   if (pre && pre.mem64 && !msg.mem64 && !(SP_CODE && single.on)) delete globalThis.GEX_MEM64;
   let gex;
+  const make = () => new Gex(new WorkerEnv(), {
+    kernel: msg.kernel ? { ...msg.kernel, stackTop: msg.kernelStack } : null,
+    // A thread joins its process's memory; a process makes one. `shared` only
+    // decides whether the memory a process builds can have threads later.
+    // A fork child may be given an exited process's memory, zeroed
+    // (`recycledMemory`, host.mjs): the same as a new one, its pages touched.
+    memory: msg.memory ?? msg.recycledMemory ?? null,
+    moduleStore: msg.moduleStore ?? null,
+    shared: !!msg.shared,
+    modules: pooled,
+    fiber: rawPort.fiber ?? null,
+    mem64: !!msg.mem64,
+  });
   try {
-  gex = fits
-    ? pre.gex
-    : new Gex(new WorkerEnv(), {
-      kernel: msg.kernel ? { ...msg.kernel, stackTop: msg.kernelStack } : null,
-      // A thread joins its process's memory; a process makes one. `shared` only
-      // decides whether the memory a process builds can have threads later.
-      // A fork child may be given an exited process's memory, zeroed
-      // (`recycledMemory`, host.mjs): the same as a new one, its pages touched.
-      memory: msg.memory ?? msg.recycledMemory ?? null,
-      moduleStore: msg.moduleStore ?? null,
-      shared: !!msg.shared,
-      modules: pooled,
-      fiber: rawPort.fiber ?? null,
-      mem64: !!msg.mem64,
-    });
+    gex = fits ? pre.gex : await withRoom(make, !msg.memory && !msg.recycledMemory);
   } catch (e) {
     // No memory for the process (`wasmMemory`: the tab holds as many as it
     // can): it ends as a crash, said plainly (handle's caller), and the

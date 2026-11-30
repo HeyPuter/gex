@@ -1713,6 +1713,38 @@ export class ProcessHost {
     w.terminate();
   }
 
+  /**
+   * The tab ran out of address space for a new process memory (a Worker's
+   * `needMemory`, worker.mjs `withRoom`). An engine frees an exited process's
+   * memory only once every realm that held it has collected, and an idle
+   * Worker (given back, or waiting with a runtime made ahead) sits in a wait
+   * and seldom collects, so the memories of the processes it ran stay
+   * reserved though no process has them (a large apt install: about a
+   * hundred, with ten processes alive). Ending those Workers frees them at
+   * once; so does letting go of the exited memories kept for fork children.
+   * The pool fills up again as processes start.
+   */
+  #makeRoom(pid) {
+    const idle = this.#warm;
+    this.#warm = [];
+    for (const w of idle) {
+      const key = w[STACK_KEY];
+      if (key !== undefined) {
+        const slice = this.#stackOf.get(key);
+        this.#stackOf.delete(key);
+        if (slice !== undefined) this.#stacksFree.push(slice);
+      }
+      w.terminate();
+    }
+    const kept = this.#recycled.length;
+    this.#recycled.length = 0;
+    this.#roomMade++;
+    if (logNamed('mem') || this.#roomMade === 1) {
+      console.warn(`[gex] pid ${pid}: the tab had no room for a process memory: ${idle.length} idle Workers ended and ${kept} kept memories let go to make some`);
+    }
+  }
+  #roomMade = 0;
+
   /** Keep an exited process's zeroed memory for a fork child, dropping the
    *  oldest past RECYCLE_COUNT or RECYCLE_BYTES, and all of them once
    *  RECYCLE_KEEP_MS passes with no exit. */
@@ -1797,6 +1829,10 @@ export class ProcessHost {
 
   #onMessage(pid, w, m, resolve, reject) {
     switch (m?.kind) {
+      case 'needMemory':
+        this.#makeRoom(pid);
+        w.postMessage({ kind: 'memoryRoom' });
+        break;
       case 'ready': {
         // How long the Worker took to exist and load its bundle.
         if (this.#extra?.debugExit && this.#asked.has(pid)) {
