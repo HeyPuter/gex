@@ -25,7 +25,7 @@ no public demo - you need your own windows ISO for this
 <img width="959" height="599" alt="image" src="https://github.com/user-attachments/assets/b276a052-606d-4149-ac8f-f69e18671a0c" />
 
 [Demo](https://developer.puter.com/labs/wine-web/) 
-[Git](https://github.com/HeyPuter/winedemo)
+[Git](https://github.com/HeyPuter/wine-demo)
 
 
 For more technical information, see the (llm-written readme)[/LLM-README.md]
